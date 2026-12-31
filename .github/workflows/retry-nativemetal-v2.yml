@@ -1,0 +1,93 @@
+name: retry-nativemetal-v2
+
+# Retry the macOS GPU plugin build until it succeeds.
+# - Runs every 2 hours; skips when the current main SHA already has a successful build.
+# - If a build for the current SHA is queued/running, waits for the next schedule instead of
+#   dispatching a duplicate.
+# - A queue failure (the usual 15-minute "job was not acquired by Runner" case) is retried on
+#   the next schedule. A real build failure is retried too, up to MAX_FAILED runs per SHA.
+on:
+  schedule:
+    - cron: '0 */2 * * *'
+  workflow_dispatch:
+    inputs:
+      force:
+        description: 'Build even if the current main SHA already has a successful build'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  actions: write
+  contents: read
+
+concurrency:
+  group: retry-nativemetal-v2
+  cancel-in-progress: false
+
+jobs:
+  retry:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Build GPU plugin, retrying on failure
+        env:
+          GH_TOKEN: ${{ secrets.SYNC_TOKEN }}
+        run: |
+          set -euo pipefail
+          repo="${{ github.repository }}"
+          sha=$(gh api "repos/$repo/commits/main" --jq .sha)
+          echo "main sha: $sha"
+          force="${{ inputs.force || 'false' }}"
+
+          if [ "$force" != "true" ]; then
+            ok=$(gh run list --repo "$repo" --workflow build-nativemetal-v2.yml \
+              --commit "$sha" --status success --limit 1 \
+              --json databaseId --jq '.[0].databaseId // empty')
+            if [ -n "$ok" ]; then
+              echo "already built successfully for $sha (run $ok); skipping"
+              exit 0
+            fi
+          fi
+
+          running=$(gh run list --repo "$repo" --workflow build-nativemetal-v2.yml \
+            --commit "$sha" --status in_progress --limit 1 \
+            --json databaseId --jq '.[0].databaseId // empty')
+          queued=$(gh run list --repo "$repo" --workflow build-nativemetal-v2.yml \
+            --commit "$sha" --status queued --limit 1 \
+            --json databaseId --jq '.[0].databaseId // empty')
+          if [ -n "$running" ] || [ -n "$queued" ]; then
+            echo "a build is already running/queued for $sha; skipping"
+            exit 0
+          fi
+
+          failed=$(gh run list --repo "$repo" --workflow build-nativemetal-v2.yml \
+            --commit "$sha" --status failure --limit 100 \
+            --json databaseId --jq 'length')
+          echo "failed runs for $sha: $failed"
+          if [ "$failed" -ge 12 ]; then
+            echo "ERROR: $failed failed runs for $sha; stopping retries. Check the build logs or re-run manually."
+            exit 1
+          fi
+
+          before=$(gh run list --repo "$repo" --workflow build-nativemetal-v2.yml \
+            --limit 1 --json databaseId --jq '.[0].databaseId // 0')
+          gh workflow run build-nativemetal-v2.yml --repo "$repo" --ref main
+
+          run_id=""
+          for i in $(seq 1 30); do
+            sleep 5
+            latest=$(gh run list --repo "$repo" --workflow build-nativemetal-v2.yml \
+              --event workflow_dispatch --limit 1 \
+              --json databaseId --jq '.[0].databaseId // 0')
+            if [ -n "$latest" ] && [ "$latest" != "$before" ]; then
+              run_id="$latest"
+              break
+            fi
+          done
+          if [ -z "$run_id" ]; then
+            echo "could not find the dispatched run"
+            exit 1
+          fi
+          echo "dispatched run $run_id"
+          gh run watch "$run_id" --repo "$repo" --exit-status
