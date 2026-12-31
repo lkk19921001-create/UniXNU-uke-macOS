@@ -1,0 +1,58 @@
+name: sync-upstream-and-build
+
+# Daily: sync this fork from TongHuaQWQ/UniXNU-uke-macOS, then dispatch the
+# Linux 16 KiB kernel build. 05:00 Asia/Shanghai == 21:00 UTC (previous day).
+on:
+  schedule:
+    - cron: '0 21 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: sync-upstream-and-build
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    outputs:
+      changed: ${{ steps.merge.outputs.changed }}
+    steps:
+      - name: Check out fork
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+          token: ${{ secrets.SYNC_TOKEN }}
+
+      - name: Merge upstream
+        id: merge
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote add upstream https://github.com/TongHuaQWQ/UniXNU-uke-macOS.git
+          git fetch upstream main
+          if git merge-base --is-ancestor upstream/main HEAD; then
+            echo "already up to date"
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          else
+            git merge --no-edit upstream/main
+            git push origin main
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  build-kernel:
+    needs: sync
+    runs-on: ubuntu-latest
+    steps:
+      - name: Dispatch build-uke-kernel-linux
+        env:
+          GH_TOKEN: ${{ secrets.SYNC_TOKEN }}
+        run: |
+          gh workflow run build-kernel-linux.yml \
+            --repo "${{ github.repository }}" \
+            --ref main
